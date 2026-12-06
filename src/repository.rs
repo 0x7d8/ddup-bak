@@ -11,6 +11,7 @@ use crate::{
         storage::{ChunkStorage, ChunkStorageLocal},
     },
     lock::Lock,
+    walk::{EntryKind, EntryMetadata, WalkEntry},
 };
 use parking_lot::{Condvar, Mutex};
 use rayon::prelude::*;
@@ -518,6 +519,36 @@ impl Repository {
         abort: AbortCallback,
         threads: usize,
     ) -> std::io::Result<Archive> {
+        let root = root.unwrap_or(&self.directory);
+        let walker = walker.unwrap_or_else(|| {
+            ignore::WalkBuilder::new(root)
+                .follow_links(false)
+                .git_global(false)
+                .build()
+        });
+
+        self.create_archive_from_walker(
+            name,
+            host_entries(walker, root),
+            progress,
+            compression,
+            abort,
+            threads,
+        )
+    }
+
+    /// `create_archive_with_abort` over entries from any filesystem source, see
+    /// [`WalkEntry`]. Progress is reported with [`WalkEntry::display_path`], and the compression
+    /// callback gets [`WalkEntry::path`].
+    pub fn create_archive_from_walker<E: WalkEntry>(
+        &self,
+        name: &str,
+        walker: impl IntoIterator<Item = std::io::Result<E>>,
+        progress: ProgressCallback,
+        compression: CompressionFormatCallback,
+        abort: AbortCallback,
+        threads: usize,
+    ) -> std::io::Result<Archive> {
         let archive_path = self.archive_path(name)?;
         let _chunks_lock = Lock::shared(&self.chunks_lock_path())?;
         let _index_lock = Lock::exclusive(&self.index_lock_path())?;
@@ -534,14 +565,6 @@ impl Repository {
             Err(err) => return Err(err),
         }
         let index = ChunkIndex::load(&self.index_path())?;
-
-        let root = root.unwrap_or(&self.directory);
-        let walker = walker.unwrap_or_else(|| {
-            ignore::WalkBuilder::new(root)
-                .follow_links(false)
-                .git_global(false)
-                .build()
-        });
 
         // Written under a hidden name and renamed when done, so a failed backup leaves no archive.
         let partial = archive_path.with_file_name(format!(
@@ -563,7 +586,6 @@ impl Repository {
                 archive,
                 &index,
                 walker,
-                root,
                 progress,
                 compression,
                 &abort,
@@ -588,12 +610,11 @@ impl Repository {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_entries(
+    fn write_entries<E: WalkEntry>(
         &self,
         archive: Archive,
         index: &ChunkIndex,
-        walker: ignore::Walk,
-        root: &Path,
+        walker: impl IntoIterator<Item = std::io::Result<E>>,
         progress: ProgressCallback,
         compression: CompressionFormatCallback,
         abort: &AbortCallback,
@@ -625,83 +646,70 @@ impl Repository {
                 }
                 check_abort(abort)?;
 
-                let item = match item {
-                    Ok(item) => item,
-                    // Errors inside the repository's own directories are skipped along with them.
-                    Err(err)
-                        if walk_error_path(&err).is_some_and(|path| {
-                            path.strip_prefix(root).is_ok_and(is_repository_internal)
-                        }) =>
-                    {
-                        continue;
-                    }
-                    Err(err) => return Err(std::io::Error::other(err)),
-                };
-                let path = item.path();
-                let relative = path.strip_prefix(root).map_err(|_| {
-                    invalid(format!("{} is outside {}", path.display(), root.display()))
-                })?;
+                let item = item?;
+                let relative = item.path();
                 let Some(name) = relative.file_name() else {
                     continue;
                 };
                 let name = name
                     .to_str()
                     .ok_or_else(|| {
-                        invalid(format!("{} is not a valid UTF-8 file name", path.display()))
+                        invalid(format!(
+                            "{} is not a valid UTF-8 file name",
+                            item.display_path().display()
+                        ))
                     })?
                     .to_owned();
-                // Checked per path: the walker still descends into directories we skip.
-                if is_repository_internal(relative) {
-                    continue;
-                }
                 // Refuse what the reader would reject, before publishing.
                 let max_depth = crate::archive::DecodeLimits::default().max_depth;
                 if relative.iter().count() > max_depth {
                     return Err(invalid(format!(
                         "{} is nested deeper than the {max_depth} levels an archive can hold",
-                        path.display()
+                        item.display_path().display()
                     )));
                 }
                 let parent = relative.parent().map(Path::to_path_buf).unwrap_or_default();
 
-                let metadata = path.symlink_metadata()?;
-                if metadata.is_file() {
-                    job.files.acquire();
-                    let (job, path, relative) = (&job, path.to_path_buf(), relative.to_path_buf());
-                    scope.spawn(move |_| {
-                        record(job.write_file(&path, &relative, name, parent), &job.error);
-                        job.files.release();
-                    });
-                    continue;
-                }
-
-                let entry = if metadata.is_dir() {
-                    Entry::Directory(Box::new(DirectoryEntry {
+                let metadata = item.metadata()?;
+                let entry = match metadata.kind {
+                    EntryKind::File => {
+                        job.files.acquire();
+                        let job = &job;
+                        scope.spawn(move |_| {
+                            record(job.write_file(&item, name, parent), &job.error);
+                            job.files.release();
+                        });
+                        continue;
+                    }
+                    EntryKind::Directory => Entry::Directory(Box::new(DirectoryEntry {
                         name,
-                        mode: metadata.permissions().into(),
-                        owner: metadata_owner(&metadata),
-                        mtime: modified(&metadata),
+                        mode: metadata.mode,
+                        owner: metadata.owner,
+                        mtime: metadata.mtime,
                         entries: Vec::new(),
-                    }))
-                } else if metadata.is_symlink() {
-                    let target = std::fs::read_link(path)?;
-                    Entry::Symlink(Box::new(SymlinkEntry {
-                        name,
-                        mode: metadata.permissions().into(),
-                        owner: metadata_owner(&metadata),
-                        mtime: modified(&metadata),
-                        target: target
-                            .to_str()
-                            .ok_or_else(|| {
-                                invalid(format!("{} has a non-UTF-8 target", path.display()))
-                            })?
-                            .to_owned(),
-                        target_dir: path.is_dir(),
-                    }))
-                } else {
-                    continue;
+                    })),
+                    EntryKind::Symlink => {
+                        let target = item.read_link()?;
+                        Entry::Symlink(Box::new(SymlinkEntry {
+                            name,
+                            mode: metadata.mode,
+                            owner: metadata.owner,
+                            mtime: metadata.mtime,
+                            target: target
+                                .to_str()
+                                .ok_or_else(|| {
+                                    invalid(format!(
+                                        "{} has a non-UTF-8 target",
+                                        item.display_path().display()
+                                    ))
+                                })?
+                                .to_owned(),
+                            target_dir: item.target_is_dir(),
+                        }))
+                    }
+                    EntryKind::Other => continue,
                 };
-                job.add(path, parent, entry);
+                job.add(item.display_path(), parent, entry);
             }
 
             Ok::<(), std::io::Error>(())
@@ -712,7 +720,14 @@ impl Repository {
         }
 
         let mut archive = job.archive.into_inner();
-        archive.entries = assemble(PathBuf::new(), &mut job.children.into_inner());
+        let mut children = job.children.into_inner();
+        archive.entries = assemble(PathBuf::new(), &mut children);
+        if let Some(orphaned) = children.keys().next() {
+            return Err(invalid(format!(
+                "{} was walked without its parent directory",
+                orphaned.display()
+            )));
+        }
         Ok(archive)
     }
 
@@ -1411,6 +1426,75 @@ enum Readability {
 }
 
 /// Whether a path relative to the backup root lies in a repository's own directory.
+/// Entries of an `ignore` walk under `root`, resolved by host path. Errors and entries inside
+/// the repository's own directories are skipped.
+fn host_entries(
+    walker: ignore::Walk,
+    root: &Path,
+) -> impl Iterator<Item = std::io::Result<HostEntry>> + '_ {
+    walker.filter_map(move |item| {
+        let item = match item {
+            Ok(item) => item,
+            Err(err)
+                if walk_error_path(&err).is_some_and(|path| {
+                    path.strip_prefix(root).is_ok_and(is_repository_internal)
+                }) =>
+            {
+                return None;
+            }
+            Err(err) => return Some(Err(std::io::Error::other(err))),
+        };
+        let path = item.into_path();
+        let relative = match path.strip_prefix(root) {
+            // Checked per path: the walker still descends into directories we skip.
+            Ok(relative) if is_repository_internal(relative) => return None,
+            Ok(relative) => relative.to_path_buf(),
+            Err(_) => {
+                return Some(Err(invalid(format!(
+                    "{} is outside {}",
+                    path.display(),
+                    root.display()
+                ))));
+            }
+        };
+        Some(Ok(HostEntry {
+            host_path: path,
+            relative,
+        }))
+    })
+}
+
+struct HostEntry {
+    host_path: PathBuf,
+    relative: PathBuf,
+}
+
+impl WalkEntry for HostEntry {
+    fn path(&self) -> &Path {
+        &self.relative
+    }
+
+    fn display_path(&self) -> &Path {
+        &self.host_path
+    }
+
+    fn metadata(&self) -> std::io::Result<EntryMetadata> {
+        Ok((&self.host_path.symlink_metadata()?).into())
+    }
+
+    fn open(&self) -> std::io::Result<File> {
+        open_nofollow(&self.host_path)
+    }
+
+    fn read_link(&self) -> std::io::Result<PathBuf> {
+        std::fs::read_link(&self.host_path)
+    }
+
+    fn target_is_dir(&self) -> bool {
+        self.host_path.is_dir()
+    }
+}
+
 fn is_repository_internal(relative: &Path) -> bool {
     relative
         .iter()
@@ -1486,10 +1570,9 @@ impl Job<'_> {
         self.children.lock().entry(parent).or_default().push(entry);
     }
 
-    fn write_file(
+    fn write_file<E: WalkEntry>(
         &self,
-        path: &Path,
-        relative: &Path,
+        item: &E,
         name: String,
         parent: PathBuf,
     ) -> std::io::Result<()> {
@@ -1497,15 +1580,15 @@ impl Job<'_> {
             return Ok(());
         }
 
-        let file = open_nofollow(path)?;
+        let file = item.open()?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(std::io::Error::other(format!(
                 "{} changed while being read",
-                path.display()
+                item.display_path().display()
             )));
         }
-        let (hashes, size) = self.chunk_file(file, &metadata, relative)?;
+        let (hashes, size) = self.chunk_file(file, &metadata, item.path())?;
 
         let entry = self.archive.lock().write_file_entry(
             hashes.as_flattened(),
@@ -1516,7 +1599,7 @@ impl Job<'_> {
             metadata_owner(&metadata),
             CompressionFormat::None,
         )?;
-        self.add(path, parent, Entry::File(entry));
+        self.add(item.display_path(), parent, Entry::File(entry));
         Ok(())
     }
 
@@ -1689,8 +1772,12 @@ fn open_dir(path: &Path) -> std::io::Result<File> {
 fn open_nofollow(path: &Path) -> std::io::Result<File> {
     let mut options = File::options();
     options.read(true);
+    // Non-blocking so a FIFO swapped in for a file fails the type check instead of hanging.
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
     options.open(path)
 }
 

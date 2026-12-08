@@ -31,6 +31,8 @@ const MAX_REFERENCES: u64 = 1 << 62;
 
 /// Chunk file: a format byte followed by the data.
 const CHUNK_HEADER_LEN: u64 = 1;
+/// Largest stored chunk content, format byte included, that reads accept.
+pub(crate) const MAX_CHUNK_CONTENT_LEN: u64 = MAX_STORED_CHUNK_SIZE as u64 + CHUNK_HEADER_LEN;
 
 /// Index formats: 1 is Deflate, BLAKE2b and keyed by chunk id (see `load_v1`). 2 is Deflate and
 /// BLAKE3. 3 is raw with the hash algorithm in the header. 4 is 3 plus a trailing BLAKE3 checksum.
@@ -722,11 +724,42 @@ pub(crate) fn read_chunk(
 }
 
 fn read_chunk_unverified(storage: &dyn ChunkStorage, hash: &ChunkHash) -> std::io::Result<Vec<u8>> {
+    decode_chunk(read_chunk_content(storage, hash)?, hash)
+}
+
+/// A chunk's stored content, format byte included, read up to the size `decode_chunk` accepts.
+pub(crate) fn read_chunk_content(
+    storage: &dyn ChunkStorage,
+    hash: &ChunkHash,
+) -> std::io::Result<Vec<u8>> {
     let mut content = Vec::new();
     storage
         .read_chunk_content(hash)?
-        .take(MAX_STORED_CHUNK_SIZE as u64 + CHUNK_HEADER_LEN + 1)
+        .take(MAX_CHUNK_CONTENT_LEN + 1)
         .read_to_end(&mut content)?;
+    Ok(content)
+}
+
+/// Checks stored chunk content against `hash`, so it can be stored or sent as is.
+pub(crate) fn verify_chunk_content(
+    content: &[u8],
+    algorithm: HashAlgorithm,
+    hash: &ChunkHash,
+) -> std::io::Result<()> {
+    let matches = match content.split_first() {
+        Some((&format, data)) if format == CompressionFormat::None.encode() => {
+            content.len() as u64 <= MAX_CHUNK_CONTENT_LEN && algorithm.hash(data) == *hash
+        }
+        _ => algorithm.hash(&decode_chunk(content.to_vec(), hash)?) == *hash,
+    };
+    if !matches {
+        return Err(invalid(format!("chunk {} is corrupted", hex(hash))));
+    }
+    Ok(())
+}
+
+/// Decompresses stored chunk content, without checking it against `hash`.
+fn decode_chunk(mut content: Vec<u8>, hash: &ChunkHash) -> std::io::Result<Vec<u8>> {
     let corrupted = || invalid(format!("chunk {} is corrupted", hex(hash)));
     // Every decoder error means a corrupt chunk.
     let broken = |err: std::io::Error| invalid(format!("chunk {} is corrupted: {err}", hex(hash)));

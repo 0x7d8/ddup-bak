@@ -160,6 +160,34 @@ writers, including restores from another repository, must not modify the same de
 publication. the non-replacing `restore_archive_to` / `restore_entries_to` APIs never overwrite or
 follow existing destination paths.
 
+### transfer streams
+
+`Repository::export_archive` and `Repository::import_archive_writer` move an archive between repositories.
+first the receiver opens an import, which takes the same locks a backup takes and holds them until it
+finishes. the sender lists the archive's chunks (`archive_chunks`). the receiver answers with those it has
+(`ArchiveImport::existing_chunks`): a chunk counts as present only if the index counts it and storage holds
+it, since an uncounted chunk file may be a torn leftover of a crashed backup. the stream then carries every
+other chunk with its content; the present ones are referenced by the archive's hash lists alone.
+
+`    u8[7]      ` - `DDUPXFR`<br>
+`    u8         ` - stream version (1)<br>
+`    u8         ` - hash algorithm, which must match the receiver's<br>
+`    varint(u64)` - byte length of the archive<br>
+`...u8         ` - the repository archive file as stored<br>
+`...record     ` - `u8` 1, `u8[32]` chunk hash, `varint(u64)` content length, chunk file content (format byte and data)<br>
+`    u8         ` - 0, ending the records<br>
+`    u8[32]     ` - BLAKE3 hash of everything above
+
+the checksum catches truncation and corruption, not tampering. the receiver checks every chunk against its
+hash, refuses chunks the archive doesn't use and content longer than a chunk can be, and fails unless each
+chunk the archive uses either arrived or was present. it re-encodes the archive with uncompressed hash lists,
+as a backup writes them, so only the entry table and hash lists of the sent file are kept. a record is
+buffered whole, so a malicious sender can make the receiver hold up to 1 GiB.
+
+an import is published like a backup: chunks are written and synced, the index is saved, then
+`.partial-<hash>` is moved into place. the received file is kept as `.partial-<hash>-import` until it is
+re-encoded; `clean` removes either one left by an interrupted import.
+
 ### changes from version 1
 
 version 1 repository archives referenced chunks by index-assigned ids. opening such a repository rewrites its

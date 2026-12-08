@@ -9,11 +9,11 @@ use std::{
 
 const POLL: Duration = Duration::from_millis(10);
 
-static READERS: LazyLock<Mutex<Vec<Arc<Handle>>>> = LazyLock::new(Default::default);
+static HELD: LazyLock<Mutex<Vec<Arc<Handle>>>> = LazyLock::new(Default::default);
 
 pub struct Lock {
     handle: Arc<Handle>,
-    reader: bool,
+    registered: bool,
 }
 
 impl Lock {
@@ -22,7 +22,7 @@ impl Lock {
         handle.as_file().lock_shared()?;
         Ok(Self {
             handle: Arc::new(handle),
-            reader: false,
+            registered: false,
         })
     }
 
@@ -30,23 +30,32 @@ impl Lock {
         let handle = open(path)?;
         handle.as_file().lock_shared()?;
         let handle = Arc::new(handle);
-        READERS.lock().push(Arc::clone(&handle));
+        HELD.lock().push(Arc::clone(&handle));
         Ok(Self {
             handle,
-            reader: true,
+            registered: true,
         })
     }
 
-    /// Polls instead of blocking, so a reader opened in this process meanwhile makes it fail
-    /// with `WouldBlock` instead of hanging.
+    /// `exclusive`, held across calls: while it is, `exclusive` on the same path in this process
+    /// fails with `WouldBlock` instead of waiting forever.
+    pub fn writer(path: &Path) -> std::io::Result<Self> {
+        let mut lock = Self::exclusive(path)?;
+        HELD.lock().push(Arc::clone(&lock.handle));
+        lock.registered = true;
+        Ok(lock)
+    }
+
+    /// Polls instead of blocking, so a reader or writer opened in this process meanwhile makes it
+    /// fail with `WouldBlock` instead of hanging.
     pub fn exclusive(path: &Path) -> std::io::Result<Self> {
         let handle = open(path)?;
         loop {
-            if READERS.lock().iter().any(|reader| **reader == handle) {
+            if HELD.lock().iter().any(|reader| **reader == handle) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,
                     format!(
-                        "{} is held by an entry reader open in this process",
+                        "{} is held by an entry reader, export or import open in this process",
                         path.display()
                     ),
                 ));
@@ -59,16 +68,15 @@ impl Lock {
         }
         Ok(Self {
             handle: Arc::new(handle),
-            reader: false,
+            registered: false,
         })
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        if self.reader {
-            READERS
-                .lock()
+        if self.registered {
+            HELD.lock()
                 .retain(|reader| !Arc::ptr_eq(reader, &self.handle));
         }
     }

@@ -11,13 +11,14 @@ use crate::{
         storage::{ChunkStorage, ChunkStorageLocal},
     },
     lock::Lock,
+    transfer::{self, ArchiveExport, ArchiveImport},
     walk::{EntryKind, EntryMetadata, WalkEntry},
 };
 use parking_lot::{Condvar, Mutex};
 use rayon::prelude::*;
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{File, FileTimes, Metadata},
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -915,6 +916,110 @@ impl Repository {
         ))
     }
 
+    /// Every chunk an archive uses, once each, in the order the archive first uses them.
+    pub fn archive_chunks(&self, name: &str) -> std::io::Result<Vec<ChunkHash>> {
+        let _lock = Lock::shared(&self.chunks_lock_path())?;
+        unique_hashes(self.get_archive(name)?)
+    }
+
+    /// The subset of `hashes` this repository holds. Only a hint: a delete or clean may remove
+    /// some before they are used. [`ArchiveImport::existing_chunks`] holds them until the import
+    /// is done.
+    pub fn existing_chunks(&self, hashes: &[ChunkHash]) -> std::io::Result<Vec<ChunkHash>> {
+        let _lock = Lock::shared(&self.chunks_lock_path())?;
+        let index = ChunkIndex::load(&self.index_path())?;
+        transfer::existing_chunks(&index, &*self.storage, hashes)
+    }
+
+    /// Opens a stream of an archive and the chunks it uses that are not in `remote`, for
+    /// [`Repository::import_archive_writer`] on another repository. Get `remote` from the
+    /// receiver's [`ArchiveImport::existing_chunks`] over [`Repository::archive_chunks`].
+    ///
+    /// While the stream is open, `clean`, `delete_archive` and `rebuild` in this process fail with
+    /// `WouldBlock`.
+    pub fn export_archive(
+        &self,
+        name: &str,
+        remote: &HashSet<ChunkHash>,
+    ) -> std::io::Result<ArchiveExport> {
+        // Locked before reading the archive so a delete can't run in between.
+        let lock = Lock::reader(&self.chunks_lock_path())?;
+        let mut hashes = unique_hashes(self.get_archive(name)?)?;
+        hashes.retain(|hash| !remote.contains(hash));
+        ArchiveExport::new(
+            File::open(self.archive_path(name)?)?,
+            hashes,
+            Arc::clone(&self.storage),
+            self.hash_algorithm,
+            lock,
+        )
+    }
+
+    /// Starts importing a stream from [`Repository::export_archive`] as archive `name`. Answer
+    /// the sender with [`ArchiveImport::existing_chunks`], write the stream into it, then call
+    /// [`ArchiveImport::finish`].
+    ///
+    /// Until it is finished or dropped, backups and imports into this repository wait for it,
+    /// and in this process they and `clean`, `delete_archive` and `rebuild` fail with
+    /// `WouldBlock`.
+    pub fn import_archive_writer(&self, name: &str) -> std::io::Result<ArchiveImport> {
+        let archive_path = self.archive_path(name)?;
+        let chunks_lock = Lock::reader(&self.chunks_lock_path())?;
+        let index_lock = Lock::writer(&self.index_lock_path())?;
+        // Checked under the writer lock, as in `create_archive_from_walker`.
+        match archive_path.symlink_metadata() {
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("archive {name} already exists"),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let index = ChunkIndex::load(&self.index_path())?;
+
+        let partial = archive_path.with_file_name(format!(
+            ".partial-{}",
+            &chunks::hex(blake3::hash(name.as_bytes()).as_bytes())[..16]
+        ));
+        ArchiveImport::new(
+            Arc::clone(&self.storage),
+            self.hash_algorithm,
+            index,
+            self.index_path(),
+            archive_path,
+            partial,
+            chunks_lock,
+            index_lock,
+        )
+    }
+
+    /// Imports a whole stream from `reader`, see [`Repository::import_archive_writer`]. Stops
+    /// with an error, leaving no archive, once `abort` returns true; it is polled between reads
+    /// and once more before the archive is published.
+    pub fn import_archive(
+        &self,
+        name: &str,
+        mut reader: impl Read,
+        abort: AbortCallback,
+    ) -> std::io::Result<Archive> {
+        let mut import = self.import_archive_writer(name)?;
+        let mut buffer = vec![0; 65536];
+        loop {
+            check_abort(&abort)?;
+            let len = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(len) => len,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            import.write_all(&buffer[..len])?;
+        }
+        check_abort(&abort)?;
+        import.finish()
+    }
+
     pub fn unreadable_archives(&self) -> std::io::Result<Vec<String>> {
         let mut unreadable = Vec::new();
         for name in self.list_archives()? {
@@ -1529,9 +1634,18 @@ fn collect_hashes(entries: Vec<Entry>, hashes: &mut Vec<ChunkHash>) -> std::io::
     Ok(())
 }
 
+/// Chunks of an archive, once each, in first-use order.
+fn unique_hashes(archive: Archive) -> std::io::Result<Vec<ChunkHash>> {
+    let mut hashes = Vec::new();
+    collect_hashes(archive.into_entries(), &mut hashes)?;
+    let mut seen = HashSet::with_capacity(hashes.len());
+    hashes.retain(|hash| seen.insert(*hash));
+    Ok(hashes)
+}
+
 fn check_abort(abort: &AbortCallback) -> std::io::Result<()> {
     if abort.as_ref().is_some_and(|abort| abort()) {
-        return Err(std::io::Error::other("archive creation aborted"));
+        return Err(std::io::Error::other("operation aborted"));
     }
     Ok(())
 }

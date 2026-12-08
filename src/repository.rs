@@ -23,10 +23,13 @@ use std::{
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 const RESTORE_WINDOW: usize = 4;
+/// How long an exclusive lock waits for holders registered in this process, see
+/// [`Repository::set_lock_timeout`].
+pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 pub type DeletionProgressCallback = Option<Arc<dyn Fn(&ChunkHash, bool) + Send + Sync + 'static>>;
 pub type RebuildProgressCallback = Option<Arc<dyn Fn(&ChunkHash, u64) + Send + Sync + 'static>>;
@@ -38,6 +41,7 @@ pub struct Repository {
     chunk_size: usize,
     max_chunk_count: usize,
     hash_algorithm: HashAlgorithm,
+    lock_timeout: Option<Duration>,
 }
 
 impl Repository {
@@ -402,7 +406,18 @@ impl Repository {
             chunk_size,
             max_chunk_count,
             hash_algorithm,
+            lock_timeout: Some(DEFAULT_LOCK_TIMEOUT),
         }
+    }
+
+    /// How long `delete_archive` and `clean` wait for entry readers, exports, imports and
+    /// [`Repository::shared_lock`]s open in this process, and an import for another import
+    /// under the same name, before failing with `WouldBlock`; `None` waits forever. The limit
+    /// guards against the caller holding one of them itself, which would never end. Defaults to
+    /// [`DEFAULT_LOCK_TIMEOUT`]. Holders in other processes are always waited for. `open` and
+    /// `rebuild` run before this can be set, so they fail at once instead.
+    pub fn set_lock_timeout(&mut self, timeout: Option<Duration>) {
+        self.lock_timeout = timeout;
     }
 
     fn chunks_directory(directory: &Path, chunks_directory: Option<&Path>) -> PathBuf {
@@ -428,7 +443,7 @@ impl Repository {
 
     /// Blocks chunk deletion while held, for keeping archive entries across calls.
     pub fn shared_lock(&self) -> std::io::Result<Lock> {
-        Lock::shared(&self.chunks_lock_path())
+        Lock::reader(&self.chunks_lock_path())
     }
 
     fn chunks_lock_path(&self) -> PathBuf {
@@ -552,19 +567,9 @@ impl Repository {
     ) -> std::io::Result<Archive> {
         let archive_path = self.archive_path(name)?;
         let _chunks_lock = Lock::shared(&self.chunks_lock_path())?;
-        let _index_lock = Lock::exclusive(&self.index_lock_path())?;
-        // Checked under the writer lock so concurrent creators see each other's archives. A
-        // dangling symlink counts as taken.
-        match archive_path.symlink_metadata() {
-            Ok(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("archive {name} already exists"),
-                ));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
+        let _index_lock = Lock::exclusive_timeout(&self.index_lock_path(), self.lock_timeout)?;
+        // Checked under the writer lock so concurrent creators see each other's archives.
+        archive_exists(name, &archive_path)?;
         let index = ChunkIndex::load(&self.index_path())?;
 
         // Written under a hidden name and renamed when done, so a failed backup leaves no archive.
@@ -799,7 +804,10 @@ impl Repository {
         let locks = self.directory.join(".ddup-bak/restore-locks");
         std::fs::create_dir_all(&locks)?;
         let key = chunks::hex(blake3::hash(destination.as_os_str().as_encoded_bytes()).as_bytes());
-        let _turn = Lock::exclusive(&locks.join(format!("destination-{}", &key[..16])))?;
+        let _turn = Lock::exclusive_timeout(
+            &locks.join(format!("destination-{}", &key[..16])),
+            self.lock_timeout,
+        )?;
         let mut staging = crate::restore::StagedRestore::new(&destination)?;
         let staged = staging.path();
         // Report where entries end up, as the caller named it, not where they are staged.
@@ -896,8 +904,9 @@ impl Repository {
         Ok(())
     }
 
-    /// Opens a streaming reader over a file entry's content. While the reader is open, `clean`,
-    /// `delete_archive` and `rebuild` in this process fail with `WouldBlock`.
+    /// Opens a streaming reader over a file entry's content. While the reader is open, `clean`
+    /// and `delete_archive` wait for it, in this process up to the lock timeout (see
+    /// [`Repository::set_lock_timeout`]), and `rebuild` in this process fails with `WouldBlock`.
     pub fn entry_reader(&self, entry: Entry) -> std::io::Result<EntryReader> {
         let lock = Lock::reader(&self.chunks_lock_path())?;
         self.entry_reader_with(entry, lock)
@@ -935,8 +944,9 @@ impl Repository {
     /// [`Repository::import_archive_writer`] on another repository. Get `remote` from the
     /// receiver's [`ArchiveImport::existing_chunks`] over [`Repository::archive_chunks`].
     ///
-    /// While the stream is open, `clean`, `delete_archive` and `rebuild` in this process fail with
-    /// `WouldBlock`.
+    /// While the stream is open, `clean` and `delete_archive` wait for it, in this process up to
+    /// the lock timeout (see [`Repository::set_lock_timeout`]), and `rebuild` in this process
+    /// fails with `WouldBlock`.
     pub fn export_archive(
         &self,
         name: &str,
@@ -959,39 +969,36 @@ impl Repository {
     /// the sender with [`ArchiveImport::existing_chunks`], write the stream into it, then call
     /// [`ArchiveImport::finish`].
     ///
-    /// Until it is finished or dropped, backups and imports into this repository wait for it,
-    /// and in this process they and `clean`, `delete_archive` and `rebuild` fail with
-    /// `WouldBlock`.
+    /// Until it is finished or dropped, `clean`, `delete_archive` and `rebuild` wait for it, in
+    /// this process up to the lock timeout (see [`Repository::set_lock_timeout`]), and so does
+    /// another import under the same name. Backups and other imports go ahead meanwhile; the
+    /// index is only locked while [`ArchiveImport::finish`] publishes.
     pub fn import_archive_writer(&self, name: &str) -> std::io::Result<ArchiveImport> {
         let archive_path = self.archive_path(name)?;
+        let key = &chunks::hex(blake3::hash(name.as_bytes()).as_bytes())[..16];
+        // Keeps chunks the index counts from being deleted until the import is done, so the
+        // answer to `existing_chunks` stays true without holding the index lock.
         let chunks_lock = Lock::reader(&self.chunks_lock_path())?;
-        let index_lock = Lock::writer(&self.index_lock_path())?;
-        // Checked under the writer lock, as in `create_archive_from_walker`.
-        match archive_path.symlink_metadata() {
-            Ok(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("archive {name} already exists"),
-                ));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
+        let locks = self.directory.join(".ddup-bak/import-locks");
+        std::fs::create_dir_all(&locks)?;
+        let name_lock = Lock::writer_timeout(&locks.join(key), self.lock_timeout)?;
+        // Fails early; `finish` checks again under the index lock, as creators do.
+        archive_exists(name, &archive_path)?;
         let index = ChunkIndex::load(&self.index_path())?;
 
-        let partial = archive_path.with_file_name(format!(
-            ".partial-{}",
-            &chunks::hex(blake3::hash(name.as_bytes()).as_bytes())[..16]
-        ));
+        // Not `.partial-<key>`, which a backup under the same name would remove.
+        let partial = archive_path.with_file_name(format!(".partial-import-{key}"));
         ArchiveImport::new(
             Arc::clone(&self.storage),
             self.hash_algorithm,
             index,
             self.index_path(),
+            self.index_lock_path(),
+            self.lock_timeout,
             archive_path,
             partial,
             chunks_lock,
-            index_lock,
+            name_lock,
         )
     }
 
@@ -1079,7 +1086,7 @@ impl Repository {
     ) -> std::io::Result<()> {
         let archive_path = self.archive_path(name)?;
         let marker = self.deleting_path(name);
-        let _lock = Lock::exclusive(&self.chunks_lock_path())?;
+        let _lock = Lock::exclusive_timeout(&self.chunks_lock_path(), self.lock_timeout)?;
         let live = archive_path.exists();
         if !live
             && !self
@@ -1292,7 +1299,7 @@ impl Repository {
     /// Deletes unreferenced chunks, including ones left behind by interrupted backups and deletes.
     /// `progress` is called once per deleted chunk, always with `deleted` set.
     pub fn clean(&self, progress: DeletionProgressCallback) -> std::io::Result<()> {
-        let _lock = Lock::exclusive(&self.chunks_lock_path())?;
+        let _lock = Lock::exclusive_timeout(&self.chunks_lock_path(), self.lock_timeout)?;
         Self::refuse_deletion(&self.unreadable_archives()?)?;
         let index = ChunkIndex::load(&self.index_path())?;
         let (index, markers) = self.settle_pending(index, &progress)?;
@@ -1632,6 +1639,18 @@ fn collect_hashes(entries: Vec<Entry>, hashes: &mut Vec<ChunkHash>) -> std::io::
         }
     }
     Ok(())
+}
+
+/// Fails with `AlreadyExists` if `archive_path` is taken; a dangling symlink counts as taken.
+pub(crate) fn archive_exists(name: &str, archive_path: &Path) -> std::io::Result<()> {
+    match archive_path.symlink_metadata() {
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("archive {name} already exists"),
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Chunks of an archive, once each, in first-use order.

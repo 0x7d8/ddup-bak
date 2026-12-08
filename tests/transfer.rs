@@ -16,6 +16,8 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 
@@ -157,6 +159,34 @@ fn assert_same_files(source: &Path, restored: &Path, paths: &[&str]) {
             "{path}"
         );
     }
+}
+
+fn join_within<T>(handle: JoinHandle<T>, deadline: Duration) -> T {
+    let start = Instant::now();
+    while !handle.is_finished() {
+        assert!(
+            start.elapsed() < deadline,
+            "still blocked after {deadline:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    handle.join().unwrap()
+}
+
+fn partial_files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(partial_files(&path));
+        } else if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(".partial"))
+        {
+            found.push(path);
+        }
+    }
+    found
 }
 
 fn varint(mut value: u64) -> Vec<u8> {
@@ -412,7 +442,10 @@ fn deleting_an_imported_archive_keeps_the_chunks_an_older_archive_shares() {
 
 #[test]
 fn an_open_export_blocks_clean_delete_and_rebuild() {
-    let (sender, _) = sender_with_archive("a");
+    let (mut sender, _) = sender_with_archive("a");
+    sender
+        .repository
+        .set_lock_timeout(Some(Duration::from_millis(200)));
     let export = sender
         .repository
         .export_archive("a", &HashSet::new())
@@ -452,6 +485,53 @@ fn an_import_into_an_existing_name_is_refused() {
             .kind(),
         ErrorKind::AlreadyExists
     );
+}
+
+#[test]
+fn a_second_import_of_the_same_name_times_out_while_the_first_is_open() {
+    let mut receiver = Fixture::new();
+    receiver
+        .repository
+        .set_lock_timeout(Some(Duration::from_millis(200)));
+    let receiver = Arc::new(receiver);
+    let _import = receiver.repository.import_archive_writer("a").unwrap();
+
+    let second = std::thread::spawn({
+        let receiver = receiver.clone();
+        move || {
+            let start = Instant::now();
+            let result = receiver.repository.import_archive_writer("a").map(drop);
+            (result, start.elapsed())
+        }
+    });
+    let (result, elapsed) = join_within(second, Duration::from_secs(10));
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+}
+
+#[test]
+fn a_second_import_of_the_same_name_goes_ahead_once_the_first_is_dropped() {
+    let (sender, source) = sender_with_archive("a");
+    let mut receiver = Fixture::new();
+    receiver
+        .repository
+        .set_lock_timeout(Some(Duration::from_secs(5)));
+    let receiver = Arc::new(receiver);
+    let stream = sender.export("a", &HashSet::new());
+    let mut first = receiver.repository.import_archive_writer("a").unwrap();
+    first.write_all(&stream[..stream.len() / 2]).unwrap();
+
+    let second = std::thread::spawn({
+        let receiver = receiver.clone();
+        let stream = stream.clone();
+        move || receiver.import("a", &stream)
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!second.is_finished());
+
+    drop(first);
+    join_within(second, Duration::from_secs(10)).unwrap();
+    assert_same_files(&source, &receiver.restore("a").unwrap(), &FILES);
 }
 
 // import_archive
@@ -763,25 +843,17 @@ fn a_dropped_import_leaves_no_archive_and_clean_removes_its_chunks() {
 }
 
 #[test]
-fn an_open_import_blocks_backups_imports_clean_and_delete() {
-    let receiver = Fixture::new();
+fn an_open_import_blocks_clean_and_delete_but_not_backups_or_other_imports() {
+    let mut receiver = Fixture::new();
+    receiver
+        .repository
+        .set_lock_timeout(Some(Duration::from_millis(200)));
     let source = receiver.source("src", &[("f", &random(20_000))]);
     receiver.backup("base", &source).unwrap();
 
     let import = receiver.repository.import_archive_writer("a").unwrap();
-    assert_eq!(
-        receiver.backup("b", &source).unwrap_err().kind(),
-        ErrorKind::WouldBlock
-    );
-    assert_eq!(
-        receiver
-            .repository
-            .import_archive_writer("c")
-            .err()
-            .unwrap()
-            .kind(),
-        ErrorKind::WouldBlock
-    );
+    receiver.backup("b", &source).unwrap();
+    drop(receiver.repository.import_archive_writer("c").unwrap());
     assert_eq!(
         receiver.repository.clean(None).unwrap_err().kind(),
         ErrorKind::WouldBlock
@@ -796,7 +868,7 @@ fn an_open_import_blocks_backups_imports_clean_and_delete() {
     );
 
     drop(import);
-    receiver.backup("b", &source).unwrap();
+    receiver.repository.delete_archive("base", None).unwrap();
 }
 
 #[test]
@@ -821,4 +893,75 @@ fn import_existing_chunks_matches_the_repository_answer() {
         .collect();
     assert!(!expected.is_empty());
     assert_eq!(existing, expected);
+}
+
+// ArchiveImport::finish
+
+#[test]
+fn backups_and_imports_during_an_open_import_keep_their_chunk_counts() {
+    let (sender, source) = sender_with_archive("a");
+    let mut receiver = Fixture::new();
+    receiver
+        .repository
+        .set_lock_timeout(Some(Duration::from_secs(5)));
+    let receiver = Arc::new(receiver);
+    let stream = sender.export("a", &HashSet::new());
+    let mut import = receiver.repository.import_archive_writer("a").unwrap();
+    import.write_all(&stream).unwrap();
+    let local = receiver.source("local", &[("shared", &random(60_000))]);
+
+    let concurrent = std::thread::spawn({
+        let receiver = receiver.clone();
+        let local = local.clone();
+        let stream = stream.clone();
+        move || {
+            receiver.backup("b", &local)?;
+            receiver.import("c", &stream)
+        }
+    });
+    join_within(concurrent, Duration::from_secs(10)).unwrap();
+    import.finish().unwrap();
+
+    receiver.repository.delete_archive("c", None).unwrap();
+    receiver.repository.clean(None).unwrap();
+    assert_same_files(&source, &receiver.restore("a").unwrap(), &FILES);
+    receiver.repository.delete_archive("a", None).unwrap();
+    receiver.repository.clean(None).unwrap();
+    assert_same_files(&local, &receiver.restore("b").unwrap(), &["shared"]);
+    receiver.repository.delete_archive("b", None).unwrap();
+    receiver.repository.clean(None).unwrap();
+    assert_eq!(receiver.stored_chunks(), 0);
+}
+
+#[test]
+fn a_backup_that_takes_the_name_first_wins_and_the_import_leaves_nothing_behind() {
+    let (sender, _) = sender_with_archive("a");
+    let mut receiver = Fixture::new();
+    receiver
+        .repository
+        .set_lock_timeout(Some(Duration::from_secs(5)));
+    let receiver = Arc::new(receiver);
+    let stream = sender.export("a", &HashSet::new());
+    let mut import = receiver.repository.import_archive_writer("a").unwrap();
+    import.write_all(&stream).unwrap();
+    let local = receiver.source("local", &[("f", &seeded(3, 20_000))]);
+
+    let backup = std::thread::spawn({
+        let receiver = receiver.clone();
+        let local = local.clone();
+        move || receiver.backup("a", &local)
+    });
+    join_within(backup, Duration::from_secs(10)).unwrap();
+    assert_eq!(
+        import.finish().unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+
+    assert_eq!(receiver.repository.list_archives().unwrap(), ["a"]);
+    assert_same_files(&local, &receiver.restore("a").unwrap(), &["f"]);
+    receiver.repository.clean(None).unwrap();
+    assert!(partial_files(&receiver.root.join("repo")).is_empty());
+    receiver.repository.delete_archive("a", None).unwrap();
+    receiver.repository.clean(None).unwrap();
+    assert_eq!(receiver.stored_chunks(), 0);
 }

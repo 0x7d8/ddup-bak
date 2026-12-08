@@ -10,6 +10,7 @@ use std::{
     io::{Read, Write},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 
 pub const STREAM_SIGNATURE: [u8; 7] = *b"DDUPXFR";
@@ -149,8 +150,12 @@ impl Read for ArchiveExport {
 pub struct ArchiveImport {
     storage: Arc<dyn ChunkStorage>,
     algorithm: HashAlgorithm,
+    /// Loaded when the import started, for `existing_chunks` and checking what arrives. It can
+    /// only have gained chunks since, as nothing deletes chunks while `_chunks_lock` is held.
     index: ChunkIndex,
     index_path: PathBuf,
+    index_lock_path: PathBuf,
+    lock_timeout: Option<Duration>,
     archive_path: PathBuf,
     partial_path: PathBuf,
     raw_path: PathBuf,
@@ -167,7 +172,7 @@ pub struct ArchiveImport {
     failed: bool,
     published: bool,
     _chunks_lock: Lock,
-    _index_lock: Lock,
+    _name_lock: Lock,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,10 +192,12 @@ impl ArchiveImport {
         algorithm: HashAlgorithm,
         index: ChunkIndex,
         index_path: PathBuf,
+        index_lock_path: PathBuf,
+        lock_timeout: Option<Duration>,
         archive_path: PathBuf,
         partial_path: PathBuf,
         chunks_lock: Lock,
-        index_lock: Lock,
+        name_lock: Lock,
     ) -> std::io::Result<Self> {
         let raw_path = partial_path.with_file_name(format!(
             "{}-import",
@@ -205,6 +212,8 @@ impl ArchiveImport {
             algorithm,
             index,
             index_path,
+            index_lock_path,
+            lock_timeout,
             archive_path,
             partial_path,
             raw_path,
@@ -218,7 +227,7 @@ impl ArchiveImport {
             failed: false,
             published: false,
             _chunks_lock: chunks_lock,
-            _index_lock: index_lock,
+            _name_lock: name_lock,
         })
     }
 
@@ -247,12 +256,24 @@ impl ArchiveImport {
             )));
         }
 
+        // Backups and other imports may have saved the index meanwhile, so it is loaded again
+        // under the lock they write it under.
+        let _index_lock = Lock::exclusive_timeout(&self.index_lock_path, self.lock_timeout)?;
+        crate::repository::archive_exists(
+            &self
+                .archive_path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy(),
+            &self.archive_path,
+        )?;
+        let index = ChunkIndex::load(&self.index_path)?;
         for hash in &self.references {
-            self.index.reference(hash);
+            index.reference(hash);
         }
         // Before the index counts the new chunks, so a crash can't leave it trusting one.
         self.storage.sync()?;
-        self.index.save(&self.index_path)?;
+        index.save(&self.index_path)?;
         let mut archive = self.archive.take().unwrap();
         archive.write_end_header()?;
         std::fs::rename(&self.partial_path, &self.archive_path)?;

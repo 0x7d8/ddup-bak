@@ -18,7 +18,8 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime},
+    thread::JoinHandle,
+    time::{Duration, Instant, SystemTime},
 };
 use tempfile::TempDir;
 
@@ -1837,7 +1838,10 @@ fn deletion_waits_for_a_backup_or_restore_in_another_thread() {
 
 #[test]
 fn a_reader_opened_while_deletion_waits_makes_it_fail_instead_of_hanging() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture
+        .repository
+        .set_lock_timeout(Some(Duration::from_millis(200)));
     let source = fixture.source("src", &[("f", &random(20_000))]);
     fixture.backup("a", &source).unwrap();
 
@@ -1880,7 +1884,10 @@ fn a_hard_link_to_the_lock_file_is_the_same_lock() {
 
 #[test]
 fn an_open_entry_reader_makes_deletion_fail_instead_of_hanging() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture
+        .repository
+        .set_lock_timeout(Some(Duration::from_millis(200)));
     let source = fixture.source("src", &[("f", &random(20_000))]);
     fixture.backup("a", &source).unwrap();
 
@@ -1907,6 +1914,120 @@ fn an_open_entry_reader_makes_deletion_fail_instead_of_hanging() {
 
     drop(reader);
     fixture.repository.delete_archive("a", None).unwrap();
+    assert_eq!(fixture.stored_chunks(), 0);
+}
+
+fn join_within<T>(handle: JoinHandle<T>, deadline: Duration) -> T {
+    let start = Instant::now();
+    while !handle.is_finished() {
+        assert!(
+            start.elapsed() < deadline,
+            "still blocked after {deadline:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    handle.join().unwrap()
+}
+
+fn lock_fixture(timeout: Duration) -> (Arc<Fixture>, PathBuf) {
+    let mut fixture = Fixture::new();
+    fixture.repository.set_lock_timeout(Some(timeout));
+    let source = fixture.source("src", &[("f", &random(20_000))]);
+    fixture.backup("a", &source).unwrap();
+    (Arc::new(fixture), source)
+}
+
+fn first_file(fixture: &Fixture) -> Entry {
+    fixture
+        .repository
+        .get_archive("a")
+        .unwrap()
+        .into_entries()
+        .into_iter()
+        .find(|entry| matches!(entry, Entry::File(_)))
+        .unwrap()
+}
+
+// Lock::exclusive_timeout
+
+#[test]
+fn exclusive_timeout_fails_once_an_in_process_reader_held_it_off_for_the_timeout() {
+    let fixture = Fixture::new();
+    let lock = fixture.chunks_dir().join("chunks.lock");
+    let _reader = Lock::reader(&lock).unwrap();
+
+    let waiter = std::thread::spawn(move || {
+        let start = Instant::now();
+        let result = Lock::exclusive_timeout(&lock, Some(Duration::from_millis(150))).map(drop);
+        (result, start.elapsed())
+    });
+    let (result, elapsed) = join_within(waiter, Duration::from_secs(10));
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert!(elapsed >= Duration::from_millis(150), "{elapsed:?}");
+}
+
+#[test]
+fn exclusive_timeout_keeps_waiting_past_the_timeout_for_an_unregistered_holder() {
+    let fixture = Fixture::new();
+    let lock = fixture.chunks_dir().join("chunks.lock");
+    // Unregistered, so it stands in for a holder in another process.
+    let held = Lock::shared(&lock).unwrap();
+
+    let waiter = std::thread::spawn(move || {
+        Lock::exclusive_timeout(&lock, Some(Duration::from_millis(100))).map(drop)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!waiter.is_finished());
+
+    drop(held);
+    join_within(waiter, Duration::from_secs(10)).unwrap();
+}
+
+// Repository::shared_lock
+
+#[test]
+fn a_held_shared_lock_makes_clean_and_delete_time_out_instead_of_hanging() {
+    let (fixture, _) = lock_fixture(Duration::from_millis(200));
+    let held = fixture.repository.shared_lock().unwrap();
+
+    let deleter = std::thread::spawn({
+        let fixture = fixture.clone();
+        move || {
+            let start = Instant::now();
+            let clean = fixture.repository.clean(None).map(drop);
+            let delete = fixture.repository.delete_archive("a", None).map(drop);
+            (clean, delete, start.elapsed())
+        }
+    });
+    let (clean, delete, elapsed) = join_within(deleter, Duration::from_secs(10));
+    assert_eq!(clean.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(delete.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+
+    drop(held);
+    fixture.repository.delete_archive("a", None).unwrap();
+}
+
+// Repository::delete_archive
+
+#[test]
+fn deletion_goes_ahead_when_an_entry_reader_is_dropped_within_the_timeout() {
+    let (fixture, _) = lock_fixture(Duration::from_secs(5));
+    let reader = fixture
+        .repository
+        .entry_reader(first_file(&fixture))
+        .unwrap();
+
+    let deleter = std::thread::spawn({
+        let fixture = fixture.clone();
+        move || fixture.repository.delete_archive("a", None).map(drop)
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!deleter.is_finished());
+
+    drop(reader);
+    join_within(deleter, Duration::from_secs(10)).unwrap();
+    assert!(fixture.repository.list_archives().unwrap().is_empty());
     assert_eq!(fixture.stored_chunks(), 0);
 }
 
